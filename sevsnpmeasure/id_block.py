@@ -7,6 +7,7 @@ import hashlib
 import base64
 import ctypes
 import argparse
+import sys
 from ctypes import c_uint8
 
 from cryptography.hazmat.primitives.asymmetric import ec, utils
@@ -16,7 +17,7 @@ from cryptography.hazmat.backends import default_backend
 DefaultIDs = bytes(0x20)
 DefaultVersion = 1
 DefaultGuestSVN = bytes(4)
-DefaultPolicy = 196608  # [0,0,3,0,0,0,0,0]
+DefaultPolicy = 196608  # 0x30000
 DefaultKeyAlgo = 1
 CurveP384 = 2
 ECKeyLength = 1028
@@ -40,14 +41,24 @@ def main() -> int:
                         help='Guest launch measurement in Base64 encoding', default=None)
     parser.add_argument('--idkey', metavar='PATH', help='id private key file')
     parser.add_argument('--authorkey', metavar='PATH', help='author private key file')
+    parser.add_argument('--igvm', action='store_true',
+                        help='output 696-byte IGVM_VHS_SNP_ID_BLOCK binary to stdout')
+    parser.add_argument('--policy', metavar='VALUE', type=lambda x: int(x, 0), default=None,
+                        help='guest policy (hex or decimal). Default: 0x30000, or 0x230000 with --igvm')
     args = parser.parse_args()
 
     if args.idkey is None or args.authorkey is None:
         parser.error("missing key files for id block")
     ld = base64.b64decode(args.measurement)
-    result = snp_calc_id_block(ld, args.idkey, args.authorkey)
 
-    print(result)
+    if args.igvm:
+        policy = args.policy if args.policy is not None else DefaultPolicy
+        data = snp_calc_igvm_id_block(ld, args.idkey, args.authorkey, policy)
+        sys.stdout.buffer.write(data)
+    else:
+        policy = args.policy if args.policy is not None else DefaultPolicy
+        result = snp_calc_id_block(ld, args.idkey, args.authorkey, policy)
+        print(result)
     return 0
 
 
@@ -92,14 +103,49 @@ class SnpSignature(ctypes.Structure):
     ]
 
 
-def snp_calc_id_block(ld: bytes, idkey_file: str, authorkey_file: str) -> str:
+class IgvmSignature(ctypes.Structure):
+    _fields_ = [
+        ("sig_r", SigR),
+        ("sig_s", SigS),
+    ]
+
+
+class IgvmPublicKey(ctypes.Structure):
+    _fields_ = [
+        ("curve", ctypes.c_uint32),
+        ("reserved", ctypes.c_char * 4),
+        ("qx", Qx),
+        ("qy", Qy),
+    ]
+
+
+class IgvmSnpIdBlock(ctypes.Structure):
+    _fields_ = [
+        ("compatibility_mask", ctypes.c_uint32),
+        ("author_key_enabled", ctypes.c_uint8),
+        ("reserved1", ctypes.c_char * 3),
+        ("launch_digest", LaunchDigest),
+        ("family_id", ctypes.c_char * 16),
+        ("image_id", ctypes.c_char * 16),
+        ("version", ctypes.c_uint32),
+        ("guest_svn", ctypes.c_uint32),
+        ("id_key_algo", ctypes.c_uint32),
+        ("auth_key_algo", ctypes.c_uint32),
+        ("id_key_sig", IgvmSignature),
+        ("id_public_key", IgvmPublicKey),
+        ("author_key_sig", IgvmSignature),
+        ("author_public_key", IgvmPublicKey),
+    ]
+
+
+def snp_calc_id_block(ld: bytes, idkey_file: str, authorkey_file: str, policy: int = DefaultPolicy) -> str:
     digest = LaunchDigest.from_buffer_copy(ld)
     id_block = IdBlock(
         launch_digest=digest,
         ids=DefaultIDs,
         version=DefaultVersion,
         guest_svn=DefaultGuestSVN,
-        policy=DefaultPolicy
+        policy=policy
     )
     id_privkey = load_private_key_from_pem_file(idkey_file)
     author_privkey = load_private_key_from_pem_file(authorkey_file)
@@ -124,6 +170,70 @@ def snp_calc_id_block(ld: bytes, idkey_file: str, authorkey_file: str) -> str:
     output_str += f"author_key: {base64.b64encode(author_key_digest).decode()}"
 
     return output_str
+
+
+def snp_calc_igvm_id_block(ld: bytes, idkey_file: str, authorkey_file: str,
+                           policy: int = DefaultPolicy) -> bytes:
+    digest = LaunchDigest.from_buffer_copy(ld)
+    id_block = IdBlock(
+        launch_digest=digest,
+        ids=DefaultIDs,
+        version=DefaultVersion,
+        guest_svn=DefaultGuestSVN,
+        policy=policy
+    )
+    id_privkey = load_private_key_from_pem_file(idkey_file)
+    author_privkey = load_private_key_from_pem_file(authorkey_file)
+
+    block_sig = sign_compact(id_privkey, bytes(id_block))
+    id_pub = marshal_igvm_public_key(id_privkey)
+    id_key_sig = sign_compact(author_privkey, marshal_ec_public_key(id_privkey))
+    author_pub = marshal_igvm_public_key(author_privkey)
+
+    igvm_block = IgvmSnpIdBlock(
+        compatibility_mask=1,
+        author_key_enabled=1,
+        launch_digest=digest,
+        family_id=bytes(16),
+        image_id=bytes(16),
+        version=DefaultVersion,
+        guest_svn=0,
+        id_key_algo=DefaultKeyAlgo,
+        auth_key_algo=DefaultKeyAlgo,
+        id_key_sig=block_sig,
+        id_public_key=id_pub,
+        author_key_sig=id_key_sig,
+        author_public_key=author_pub,
+    )
+    data = bytes(igvm_block)
+    assert len(data) == 696, f"expected 696 bytes, got {len(data)}"
+    return data
+
+
+def sign_compact(priv_key: ec.EllipticCurvePrivateKey, data: bytes) -> IgvmSignature:
+    signature_raw = priv_key.sign(data, ec.ECDSA(hashes.SHA384()))
+    r, s = utils.decode_dss_signature(signature_raw)
+    sig_r = r.to_bytes(0x48, byteorder="little")
+    sig_s = s.to_bytes(0x48, byteorder="little")
+    return IgvmSignature(
+        sig_r=SigR.from_buffer_copy(sig_r),
+        sig_s=SigS.from_buffer_copy(sig_s),
+    )
+
+
+def marshal_igvm_public_key(priv_key: ec.EllipticCurvePrivateKey) -> IgvmPublicKey:
+    pub_key = priv_key.public_key()
+    if not isinstance(pub_key.curve, ec.SECP384R1):
+        raise ValueError('SNP only supports the EC curve P-384')
+    x = pub_key.public_numbers().x
+    y = pub_key.public_numbers().y
+    qx = x.to_bytes(0x48, byteorder="little")
+    qy = y.to_bytes(0x48, byteorder="little")
+    return IgvmPublicKey(
+        curve=CurveP384,
+        qx=Qx.from_buffer_copy(qx),
+        qy=Qy.from_buffer_copy(qy),
+    )
 
 
 def sign_in_snp_format(priv_key: ec.EllipticCurvePrivateKey, data: bytes) -> bytes:
